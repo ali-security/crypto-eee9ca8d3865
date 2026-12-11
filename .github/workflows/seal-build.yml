@@ -1,0 +1,103 @@
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'go test package pattern/flags to run; empty runs the full suite'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  module-zip:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: true
+      - name: Build module zip helper
+        run: |
+          set -eux
+          HELPER=$(mktemp -d)
+          cp "$GITHUB_WORKSPACE/.github/create_mod.go" "$HELPER/"
+          cd "$HELPER"
+          go mod init example.com/mod
+          go get golang.org/x/mod@v0.24.0
+          go build -o "$RUNNER_TEMP/create_mod" .
+      - name: Create module zip
+        run: |
+          set -eux
+          mkdir -p "$RUNNER_TEMP/out"
+          # The workflow and helper are build plumbing, not part of the module.
+          rm -rf "$GITHUB_WORKSPACE/.github"
+          "$RUNNER_TEMP/create_mod" golang.org/x/crypto v0.46.0 "$GITHUB_WORKSPACE" "$RUNNER_TEMP/out/v0.46.0.zip"
+          unzip -l "$RUNNER_TEMP/out/v0.46.0.zip" | tail -n 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: ${{ runner.temp }}/out/v0.46.0.zip
+          if-no-files-found: error
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: true
+      - name: Build
+        run: |
+          set -eux
+          go version
+          go build ./...
+      - name: Build test summary tool
+        run: go build -o "$RUNNER_TEMP/test_summary.exe" .github/test_summary.go
+      - name: Build sshd password-injection wrapper (Linux)
+        if: runner.os == 'Linux'
+        # Upstream's documented build of ssh/test/sshd_test_pw.c; without it the
+        # ssh/test TestMultiAuth password cases skip.
+        run: gcc -Wall -shared -o ssh/test/sshd_test_pw.so -fPIC ssh/test/sshd_test_pw.c -ldl -lcrypt
+      - name: Test
+        run: |
+          set -eux
+          # macOS runner TMPDIR (/var/folders/...) makes ssh-agent's Unix socket
+          # path exceed the sun_path limit in ssh/agent tests; use a short one.
+          SKIP_ARGS=()
+          export SEAL_SKIP_NOTES="otr.TestAgainstLibOTR calls t.Skip unconditionally upstream (enabled, it loops forever against a libotr helper binary)"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            export TMPDIR=/tmp
+            # ssh/test TestDialUnix: the runner's sshd aborts the session with
+            # "BSM audit: setaudit_addr failed / Could not create new audit
+            # session" (non-root runner, upstream go.dev/issue/64959); the
+            # test's own skipIfIssue64959 guard does not catch the Dial EOF form.
+            SKIP_ARGS=(-skip '^TestDialUnix$')
+            export SEAL_EXCLUDED_TESTS="ssh/test.TestDialUnix on macOS (sshd BSM audit session failure, go.dev/issue/64959)"
+            SEAL_SKIP_NOTES="$SEAL_SKIP_NOTES; macOS ssh/test tests skipped by upstream's own go.dev/issue/64959 guard: the runner's sshd (non-root) cannot create a BSM audit session (setaudit_addr failed), so sessions/forwards are dropped; the same tests run and pass on the Linux leg"
+          fi
+          # -count=1: never replay cached test results from the restored GOCACHE.
+          # -race: run the whole suite under the race detector on every leg
+          # (needs cgo; gcc/clang/MinGW gcc ship on all three runner images),
+          # because the ssh mux/channel code is concurrency-sensitive.
+          # -timeout 30m: race instrumentation slows the heavier packages.
+          # test_summary echoes the -v output, then prints counts and a skip
+          # report grouped by t.Skip reason; it exits non-zero on any failure.
+          export CGO_ENABLED=1
+          go test -count=1 -race -timeout 30m "${SKIP_ARGS[@]}" -json ${{ inputs.test-filter || './...' }} 2>&1 | "$RUNNER_TEMP/test_summary.exe"
